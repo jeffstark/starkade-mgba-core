@@ -228,8 +228,13 @@ void GBASavedataForceType(struct GBASavedata* savedata, enum SavedataType type) 
 		struct VFile* vf = savedata->vf;
 		int mapMode = savedata->mapMode;
 		bool maskWriteback = savedata->maskWriteback;
+		// Starkade: GBASavedataInit closes the real save when this one is a loaded state's copy, and then nothing
+		// the game saves reaches the save file. Keep it (run-ahead goes back over the save type's detection every time).
+		struct VFile* realVf = savedata->realVf;
+		savedata->realVf = NULL;
 		GBASavedataDeinit(savedata);
 		GBASavedataInit(savedata, vf);
+		savedata->realVf = realVf;
 		savedata->mapMode = mapMode;
 		savedata->maskWriteback = maskWriteback;
 	}

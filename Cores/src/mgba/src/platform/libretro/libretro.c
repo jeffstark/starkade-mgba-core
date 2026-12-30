@@ -1130,9 +1130,42 @@ bool retro_load_game_special(unsigned game_type, const struct retro_game_info* i
 	return false;
 }
 
+// Starkade: a loaded state's save stays apart from the real one until the game saves again. This makes it the real one
+// (for a resume point newer than the save file). A state with a blank save changes nothing.
+__attribute__((visibility("default"))) bool starkade_keep_state_save(void) {
+#ifdef M_CORE_GBA
+	if (!core || core->platform(core) != mPLATFORM_GBA) {
+		return false;
+	}
+	struct GBASavedata* save = &((struct GBA*) core->board)->memory.savedata;
+	if (!save->data || !save->maskWriteback || save->vf == save->realVf) {
+		return false;
+	}
+	size_t size = GBASavedataSize(save);
+	size_t i;
+	for (i = 0; i < size; ++i) {
+		if (save->data[i] != 0xFF && save->data[i]) {
+			GBASavedataUnmask(save);
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+
 void* retro_get_memory_data(unsigned id) {
 	switch (id) {
 	case RETRO_MEMORY_SAVE_RAM:
+#ifdef M_CORE_GBA
+		// Starkade: saved since a state was loaded, so that save is the real one now. mGBA waits for a quarter of a second
+		// without a write, which quitting right after a save doesn't give it, nor a game that writes all the time.
+		if (core->platform(core) == mPLATFORM_GBA) {
+			struct GBASavedata* save = &((struct GBA*) core->board)->memory.savedata;
+			if (save->maskWriteback && save->dirty) {
+				GBASavedataUnmask(save);
+			}
+		}
+#endif
 		return savedata;
 	case RETRO_MEMORY_RTC:
 		switch (core->platform(core)) {

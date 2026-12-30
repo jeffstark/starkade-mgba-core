@@ -124,7 +124,7 @@ cm() {
   [ -z "${PATCH_ONLY:-}" ] || return 0
   local b="$SRC/$dir/build-ios"
   ( rm -rf "$b" && cmake -S "$SRC/$dir" -B "$b" -G Ninja \
-      -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_ARCHITECTURES=arm64 \
+      -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
       -DCMAKE_OSX_DEPLOYMENT_TARGET=$MIN_IOS -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release "$@" \
     && cmake --build "$b" -j"$J" ) > "$LOG/$name.log" 2>&1
   local lib; lib=$(find "$b" -name "$glob" | head -1)
@@ -151,7 +151,10 @@ build() {
     saturn)    mk saturn beetle-saturn Makefile IOSSDK="$IOSSDK" ;;  # Sega Saturn (Mednafen), GPL-2.0; interpreter only, so no JIT needed
     pcsx)      mk pcsx pcsx_rearmed Makefile.libretro DYNAREC= ;;
     mupen)     mk mupen mupen64plus-libretro-nx Makefile ;;
-    mgba)      cm mgba mgba "mgba_libretro*.dylib" -DBUILD_LIBRETRO=ON -DBUILD_QT=OFF -DBUILD_SDL=OFF \
+    mgba)      # With run-ahead on, a save made in a game whose save type the core has to detect never reached the save file.
+               grep -q 'Starkade: GBASavedataInit' "$SRC/mgba/src/gba/savedata.c" || git -C "$SRC/mgba" apply "$ROOT/patches/mgba-keep-save.patch" \
+                 || { echo "mgba save patch failed"; exit 1; }
+               cm mgba mgba "mgba_libretro*.dylib" -DBUILD_LIBRETRO=ON -DBUILD_QT=OFF -DBUILD_SDL=OFF \
                  -DUSE_FFMPEG=OFF -DUSE_ZLIB=OFF -DUSE_PNG=OFF -DUSE_LIBZIP=OFF -DUSE_SQLITE3=OFF -DUSE_ELF=OFF \
                  -DUSE_LZMA=OFF -DUSE_EPOXY=OFF -DUSE_DISCORD_RPC=OFF -DBUILD_SHARED=OFF -DBUILD_STATIC=OFF \
                  -DSKIP_LIBRARY=ON -DENABLE_SCRIPTING=OFF -DUSE_LUA=OFF -DUSE_JSON_C=OFF -DUSE_EDITLINE=OFF ;;
@@ -168,13 +171,39 @@ build() {
                # (iOS 27 only), with LTO. fmt's consteval is off for the current compiler.
                grep -q 'STARKADE_GET_METAL_LAYER' "$SRC/dolphin/Source/Core/DolphinLibretro/Common/Globals.h" \
                  || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-starkade-metal.patch" || { echo "dolphin metal patch failed"; exit 1; }
+               # The interpreter rewritten for speed: 3.4 times the stock one on a test program (Cores/tests/dolphin-interpreter).
+               # Checked in the .cpp: the new header alone can outlive a fresh copy of the source, and the old interpreter got built.
+               grep -q UseFastOps "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-fast-interpreter.patch" || { echo "dolphin interpreter patch failed"; exit 1; }
+               # A second game in one launch crashed: it jumped to code the first one had left behind.
+               grep -q 'left its blocks here' "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-restart.patch" || { echo "dolphin restart patch failed"; exit 1; }
+               # System registers, sums with carry, divisions and condition bits took a fifth of the emulated CPU's time in DKC Returns.
+               grep -q MoveToMSR "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-more-fast-instructions.patch" || { echo "dolphin more fast instructions patch failed"; exit 1; }
+               # A function's start and end: saving and restoring its registers in one step instead of one for each.
+               grep -q CountWords "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-function-calls.patch" || { echo "dolphin function calls patch failed"; exit 1; }
+               # Fast math also where a game wants FPSCR's result bits (FPRF in its GameSettings, as F-Zero GX's): that went to
+               # the stock interpreter. And its fcmpu and fcmpo, which never cleared the last result.
+               grep -q KeepFPRF "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreterFastOps.h" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-float-results.patch" || { echo "dolphin float results patch failed"; exit 1; }
+               # Games that leave the performance monitor on (F-Zero GX's race) got the stock interpreter for everything.
+               grep -q WriteMonitor "$SRC/dolphin/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-performance-monitor.patch" || { echo "dolphin performance monitor patch failed"; exit 1; }
+               # What a game draws, for the benchmark: a movie draws next to nothing (App/Emulation/Bench.swift).
+               grep -q starkade_vertices_drawn "$SRC/dolphin/Source/Core/VideoCommon/VertexLoaderManager.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-vertices-drawn.patch" || { echo "dolphin vertices drawn patch failed"; exit 1; }
+               # The GPU thread always runs when the emulated CPU does, and reads what a game sent before the game moves the FIFO.
+               grep -q 'A stop asked for before this frame' "$SRC/dolphin/Source/Core/VideoCommon/Fifo.cpp" \
+                 || git -C "$SRC/dolphin" apply "$ROOT/patches/dolphin-finish-gpu-commands.patch" || { echo "dolphin GPU commands patch failed"; exit 1; }
                # Profile-guided: pgo/dolphin.profdata is real play recorded on the M4 iPad (F-Zero GX's race, Super Monkey
                # Ball, New Super Mario Bros. Wii 1-1) with a -DSTARKADE_PGO_GEN -fprofile-instr-generate build of this
                # source. It cut the frame time about a fifth (F-Zero on the A19 Apple TV: 50 to 60 fps, 2026-12-04).
                # Re-record it after moving the Dolphin pin (out-of-date counts are only a warning, but help less).
                PGO="$ROOT/pgo/dolphin.profdata"
                cm dolphin dolphin "dolphin_libretro*.dylib" -DLIBRETRO=ON -DENABLE_VULKAN=OFF -DUSE_MGBA=OFF -DENABLE_LTO=ON \
-                 -DHAVE_PIPE2=0 -DIPHONEOS=1 "-DCMAKE_CXX_FLAGS=-DFMT_CONSTEVAL= -fprofile-instr-use=$PGO -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date" \
+                 -DCMAKE_SYSTEM_PROCESSOR=arm64 -DHAVE_PIPE2=0 -DIPHONEOS=1 "-DCMAKE_CXX_FLAGS=-DFMT_CONSTEVAL= -fprofile-instr-use=$PGO -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date" \
                  "-DCMAKE_C_FLAGS=-fprofile-instr-use=$PGO -Wno-profile-instr-unprofiled" "-DCMAKE_SHARED_LINKER_FLAGS=-fprofile-instr-use=$PGO" ;;
     citra)     # amiibo: the app writes a figure's dump (read over NFC) to <system>/amiibo.bin; the patch hands it to the game.
                grep -q 'amiibo.bin' "$SRC/azahar/src/citra_libretro/citra_libretro.cpp" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-amiibo.patch" \
@@ -182,9 +211,30 @@ build() {
                # Vulkan through MoltenVK (VulkanHost.c): MoltenVK fails pipelines that turn primitive restart off.
                grep -q 'MVK_RESTART' "$SRC/azahar/src/video_core/renderer_vulkan/vk_common.h" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-moltenvk-restart.patch" \
                  || { echo "azahar MoltenVK patch failed"; exit 1; }
+               # Batman's depth buffer lies over two color buffers of other shapes: convert it on the GPU. Azahar copied them
+               # out and back, and stopped for the GPU each time (two thirds of the emulation thread's time on an M1).
+               grep -q 'ConvertTilesToD24S8' "$SRC/azahar/src/video_core/renderer_vulkan/vk_blit_helper.h" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-color-to-depth.patch" \
+                 || { echo "azahar color to depth patch failed"; exit 1; }
+               # Azahar's later work on needing fewer shaders for the same picture. Before the next two: they build on it.
+               grep -q 'IsVertexInputDynamicStateSupported' "$SRC/azahar/src/video_core/renderer_vulkan/vk_instance.h" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-fewer-shaders.patch" \
+                 || { echo "azahar fewer shaders patch failed"; exit 1; }
+               # Neroli's faster interpreter: iOS gives us no JIT, so it runs all of the game's code.
+               grep -q 'FASTINTERP_MUSTTAIL' "$SRC/azahar/src/core/CMakeLists.txt" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-fast-interpreter.patch" \
+                 || { echo "azahar fast interpreter patch failed"; exit 1; }
+               # New shaders are built beside the game (option citra_async_shaders) and beside each other. MoltenVK's pipeline
+               # cache let one build at a time, and the game waited for its turn: pauses of seconds in each new place.
+               grep -q 'citra_async_shaders' "$SRC/azahar/src/citra_libretro/core_settings.cpp" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-smooth-shaders.patch" \
+                 || { echo "azahar smooth shaders patch failed"; exit 1; }
+               # Render passes cover the whole target. They followed each draw's area, so Batman had 130 a frame instead of 7,
+               # and the GPU stored and loaded all of its tiles each time: 91 fps against 283 (M1, no speed limit).
+               grep -q 'Starkade: always the whole framebuffer' "$SRC/azahar/src/video_core/renderer_vulkan/vk_render_manager.cpp" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-fewer-passes.patch" \
+                 || { echo "azahar fewer passes patch failed"; exit 1; }
                # The two screens apart by the open Duo's crease (option citra_screen_gap; Azahar's libretro core had none).
                grep -q 'citra_screen_gap' "$SRC/azahar/src/citra_libretro/core_settings.cpp" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-screen-gap.patch" \
                  || { echo "azahar screen gap patch failed"; exit 1; }
+               # And the top screen bigger than the touch screen, for the 3DS drawn round them (option citra_touch_width).
+               grep -q 'citra_touch_width' "$SRC/azahar/src/citra_libretro/core_settings.cpp" || git -C "$SRC/azahar" apply "$ROOT/patches/azahar-touch-width.patch" \
+                 || { echo "azahar touch width patch failed"; exit 1; }
                cm citra azahar "*_libretro*.dylib" -DENABLE_LIBRETRO=ON -DENABLE_TESTS=OFF -DCITRA_USE_PRECOMPILED_HEADERS=OFF \
                  -DENABLE_OPT=OFF -DENABLE_QT=OFF -DENABLE_SDL2=OFF -DENABLE_ROOM=OFF -DENABLE_WEB_SERVICE=OFF ;;
     prosystem) # The 7800 BIOS only shows the logo and checks the cartridge's signature, and with it the screen stayed black
